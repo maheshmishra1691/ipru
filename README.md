@@ -1,27 +1,43 @@
-# Selenium packages for offline install
+# File converter (`convert.py`)
 
-Selenium 4.51.0 and the Python packages it needs. The files in `wheels` are the official releases from PyPI. They run on Windows, Mac, and Linux with Python 3.10 or newer.
+Convert between Markdown, DOCX, and PDF:
 
-## On the office laptop
-
-Download this repository as a ZIP, unzip it, then in that folder run:
-
-```bat
-py -3 -m pip install --no-index --find-links=wheels -r requirements.txt
+```bash
+python convert.py input.ext output.ext
 ```
 
-If `py` is not recognized:
+## Supported routes
+
+| From | To |
+|------|----|
+| md   | docx, pdf |
+| docx | md, pdf |
+| pdf  | docx, md |
+
+## Install from local wheels (no PyPI needed)
+
+All packages and dependencies are in `wheels/` (Linux + Windows `win_amd64`, Python 3.12).
+
+**Windows:** double-click `install-wheels.bat`, or run:
 
 ```bat
-python -m pip install --no-index --find-links=wheels -r requirements.txt
+pip install --no-index --find-links=wheels -r requirements.txt
 ```
 
-Or double-click `install-selenium.bat`.
+**Linux / any OS:**
 
-Check the install:
-
-```bat
-python -c "import selenium; print(selenium.__version__)"
+```bash
+pip install --no-index --find-links=wheels -r requirements.txt
 ```
 
-That should print `4.51.0`.
+Install one wheel manually (pick the matching platform tag, e.g. `win_amd64` or `manylinux`):
+
+```bash
+pip install wheels\pypandoc_binary-1.17-py3-none-win_amd64.whl
+```
+
+## Notes
+
+- `pypandoc_binary` bundles Pandoc (no separate Pandoc install).
+- `docx2pdf` needs Microsoft Word on Windows/macOS; otherwise LibreOffice (`soffice`) is used as a fallback.
+- Platform-specific wheels are tagged `win_amd64` or `manylinux`; pure-Python wheels use `py3-none-any`.
