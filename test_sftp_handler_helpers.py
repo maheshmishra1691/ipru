@@ -54,12 +54,14 @@ def _install_stub_modules() -> None:
         )
 
     adapters = sys.modules["requests.adapters"]
-    adapters.HTTPAdapter = object
+    adapters.HTTPAdapter = lambda *a, **k: type("HTTPAdapter", (), {})()
 
     urllib3 = sys.modules["urllib3"]
     urllib3.disable_warnings = lambda *a, **k: None
     urllib3.exceptions = types.SimpleNamespace(InsecureRequestWarning=Warning)
-    sys.modules["urllib3.util.retry"].Retry = object
+    sys.modules["urllib3.util.retry"].Retry = (
+        lambda *a, **k: type("Retry", (), {})()
+    )
 
     opts = types.SimpleNamespace(Options=object)
     sys.modules["selenium.webdriver.chrome.options"].Options = object
@@ -120,6 +122,23 @@ class HelperTests(unittest.TestCase):
         handler._invalidate_folder_cache()
         self.assertIsNone(handler._data_html)
         self.assertIsNone(handler._data_row_index)
+
+    def test_recycle_adapters_preserves_folder_cache(self):
+        handler = SFTPHandler()
+        handler._session = type(
+            "S",
+            (),
+            {"close": lambda self: None, "mount": lambda self, *a, **k: None},
+        )()
+        handler._data_html = "<table/>"
+        handler._data_row_index = 3
+        handler._vs = "main-vs"
+        handler._rename_vs = "rename-vs"
+        handler._recycle_http_adapters()
+        self.assertEqual(handler._data_html, "<table/>")
+        self.assertEqual(handler._data_row_index, 3)
+        self.assertEqual(handler._vs, "main-vs")
+        self.assertEqual(handler._rename_vs, "rename-vs")
 
 
 if __name__ == "__main__":

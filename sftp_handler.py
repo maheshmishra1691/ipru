@@ -514,20 +514,84 @@ class SFTPHandler:
         self._data_html = None
         self._data_row_index = None
 
-    def _flush_pool_and_refresh(self) -> None:
-        """Replace adapters (flushes socket pool, preserves cookies) then refresh ViewStates."""
+    def _recycle_http_adapters(self) -> None:
+        """
+        Drop half-open pooled sockets and remount adapters.
+
+        Does not touch ViewState or folder cache — safe for in-place AJAX
+        retries when only the TCP connection is dead.
+        """
         _retry = Retry(
             total=3, read=3, connect=3,
             backoff_factor=0.5, allowed_methods=False, raise_on_status=False,
         )
+        try:
+            self._session.close()
+        except Exception:
+            pass
         self._session.mount("https://", HTTPAdapter(max_retries=_retry))
         self._session.mount("http://", HTTPAdapter(max_retries=_retry))
-        rwc = self._session.get(_CLIENT_URL, timeout=10)
+
+    def _flush_pool_and_refresh(self) -> None:
+        """Replace adapters (flushes socket pool, preserves cookies) then refresh ViewStates."""
+        self._recycle_http_adapters()
+        rwc = self._session.get(_CLIENT_URL, timeout=15)
+        # Force full body read so urllib3 does not keep a broken socket around.
+        _ = rwc.content
         # A fresh WebClient.xhtml load resets the UI to the home/root listing.
         # Any previously cached /data navigation is therefore invalid.
         self._invalidate_folder_cache()
         self._apply_viewstates_from_page(rwc.text)
         logger.debug("Connection pool flushed. ViewStates refreshed; data-folder cache cleared.")
+
+    def _post_ajax(
+        self,
+        data: dict,
+        *,
+        timeout: int = 20,
+        retries: int = 3,
+        label: str = "AJAX",
+        viewstate_attr: str = "_vs",
+    ) -> requests.Response:
+        """
+        POST a JSF AJAX request with soft connection recovery.
+
+        Fully reads the response body on success (avoids Windows tempfile /
+        broken-chunk FileNotFoundError fallout). On connection drops, recycles
+        sockets only (keeps ViewState + folder context) and retries.
+
+        *viewstate_attr* names which instance attribute supplies ViewState on
+        each attempt (``_vs`` or ``_rename_vs``).
+        """
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, retries + 1):
+            payload = dict(data)
+            if "javax.faces.ViewState" in payload:
+                payload["javax.faces.ViewState"] = (
+                    getattr(self, viewstate_attr, None) or self._vs
+                )
+            try:
+                response = self._session.post(
+                    _CLIENT_URL,
+                    headers=_AJAX_HEADERS,
+                    timeout=timeout,
+                    data=payload,
+                )
+                # Eagerly materialize body while the socket is still alive.
+                _ = response.content
+                return response
+            except _CONN_ERRORS as exc:
+                last_exc = exc
+                logger.warning(
+                    "%s connection dropped (attempt %d/%d): %s",
+                    label, attempt, retries, exc,
+                )
+                if attempt >= retries:
+                    break
+                self._recycle_http_adapters()
+                time.sleep(min(2 * attempt, 6))
+        assert last_exc is not None
+        raise last_exc
 
     def _locate_file_in_data(self, remote_filename: str) -> Tuple[str, int]:
         """
@@ -554,60 +618,58 @@ class SFTPHandler:
         """
         Select a file row so subsequent actions target the right entry.
 
-        Returns the row index actually used. If the connection drops mid-select,
-        the data-folder cache is cleared and the file is re-resolved inside
-        /data before retrying — a bare ViewState refresh leaves the UI on root,
-        so selecting a /data filename against that state is a silent no-op.
+        Returns the row index actually used. Soft-retries connection drops via
+        pool flush + re-entering /data (no EdgeDriver re-login here).
         """
-        for attempt in range(1, 3):
-            if row_index is None or self._data_html is None:
-                _, row_index = self._locate_file_in_data(remote_filename)
+        if row_index is None or self._data_html is None:
+            _, row_index = self._locate_file_in_data(remote_filename)
 
-            select_data = {
-                "javax.faces.partial.ajax": "true",
-                "javax.faces.source": "fileListForm:j_id_8w",
-                "javax.faces.partial.execute": "fileListForm:j_id_8w",
-                "javax.faces.partial.render": "toolBarForm messages fileListForm",
-                "javax.faces.behavior.event": "rowSelect",
-                "javax.faces.partial.event": "rowSelect",
-                "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
-                "fileListForm:j_id_8w_selection": remote_filename,
-                "fileListForm:j_id_8w_selectedRowKey": remote_filename,
-                "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
-                "fileListForm_SUBMIT": "1",
-                "javax.faces.ViewState": self._vs,
-            }
-            try:
-                r_sel = self._session.post(
-                    _CLIENT_URL,
-                    headers=_AJAX_HEADERS,
-                    timeout=10,
-                    data=select_data,
-                )
-            except _CONN_ERRORS:
-                if attempt == 2:
-                    raise
-                logger.warning(
-                    "rowSelect connection dropped for '%s'; retrying once after "
-                    "re-entering data folder.",
-                    remote_filename,
-                )
-                self._flush_pool_and_refresh()
-                row_index = None  # force re-resolve inside /data on next loop
-                time.sleep(1)
-                continue
+        select_data = {
+            "javax.faces.partial.ajax": "true",
+            "javax.faces.source": "fileListForm:j_id_8w",
+            "javax.faces.partial.execute": "fileListForm:j_id_8w",
+            "javax.faces.partial.render": "toolBarForm messages fileListForm",
+            "javax.faces.behavior.event": "rowSelect",
+            "javax.faces.partial.event": "rowSelect",
+            "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
+            "fileListForm:j_id_8w_selection": remote_filename,
+            "fileListForm:j_id_8w_selectedRowKey": remote_filename,
+            "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
+            "fileListForm_SUBMIT": "1",
+            "javax.faces.ViewState": self._vs,
+        }
+        try:
+            r_sel = self._post_ajax(
+                select_data,
+                timeout=15,
+                retries=3,
+                label=f"rowSelect[{remote_filename}]",
+                viewstate_attr="_vs",
+            )
+        except _CONN_ERRORS:
+            # Socket recycle was not enough; refresh page state and re-enter /data.
+            self._flush_pool_and_refresh()
+            _, row_index = self._locate_file_in_data(remote_filename)
+            select_data["fileListForm:j_id_8w_selectedRowIndex"] = str(row_index)
+            select_data["javax.faces.ViewState"] = self._vs
+            r_sel = self._post_ajax(
+                select_data,
+                timeout=15,
+                retries=2,
+                label=f"rowSelect-retry[{remote_filename}]",
+                viewstate_attr="_vs",
+            )
 
-            new_vs = self._extract_vs(r_sel.text)
-            if new_vs:
-                self._vs = new_vs
-            logger.debug("rowSelect: HTTP %s", r_sel.status_code)
-            return row_index
-
-        raise RuntimeError(f"rowSelect failed for '{remote_filename}'.")
+        new_vs = self._extract_vs(r_sel.text)
+        if new_vs:
+            self._vs = new_vs
+        logger.debug("rowSelect: HTTP %s", r_sel.status_code)
+        return row_index
 
     def _reload_rename_viewstate(self) -> None:
         """Pull a fresh renameForm ViewState without assuming current folder context."""
-        rwc = self._session.get(_CLIENT_URL, timeout=10)
+        rwc = self._session.get(_CLIENT_URL, timeout=15)
+        _ = rwc.content
         # GET WebClient.xhtml resets listing context to home/root.
         self._invalidate_folder_cache()
         self._apply_viewstates_from_page(rwc.text)
@@ -783,9 +845,8 @@ class SFTPHandler:
 
         Primary: renameForm move to /archive/<filename> — a small JSF AJAX
         request that the F5/proxy allows.
-        Fallback: upload the local copy to /archive and delete the source
-        (the /webclient/Upload endpoint is reset by the proxy/F5 on this VM,
-        so this only runs if the rename move fails).
+        Soft-retries connection drops with a pool flush first; only then does a
+        full EdgeDriver re-login. Upload fallback stays disabled on this path.
         """
         if not self._connected:
             raise RuntimeError("Not connected. Call connect() first.")
@@ -794,38 +855,53 @@ class SFTPHandler:
         self._flush_pool_and_refresh()
 
         rename_exc: Optional[Exception] = None
-        for attempt in range(1, 4):
-            try:
-                self._rename_to_archive(remote_filename)
-                return
-            except _CONN_ERRORS as exc:
-                # After the long Zoho phase the F5/proxy resets every POST on
-                # this session — GETs still work, so pool flushing is not
-                # enough. Do a full re-login for a completely fresh session.
-                rename_exc = exc
-                logger.warning(
-                    "Rename archive attempt %d/3 for '%s' hit a dropped "
-                    "connection: %s — reconnecting with a fresh login.",
-                    attempt, remote_filename, exc,
-                )
+        for hard_attempt in range(1, 4):
+            # Soft attempts: pool flush only (no EdgeDriver). The rowSelect
+            # endpoint is especially flaky after Zoho; rename itself often
+            # succeeds once sockets are replaced.
+            for soft_attempt in range(1, 4):
                 try:
-                    self.disconnect()
-                except Exception:
-                    pass
-                self._invalidate_folder_cache()
-                self.connect()
-                time.sleep(2)
-            except Exception as exc:
-                rename_exc = exc
-                logger.warning(
-                    "Rename-based archive move failed for '%s': %s.",
-                    remote_filename, exc,
-                )
+                    self._rename_to_archive(remote_filename)
+                    return
+                except _CONN_ERRORS as exc:
+                    rename_exc = exc
+                    logger.warning(
+                        "Rename archive soft-retry %d/3 (hard %d/3) for '%s' "
+                        "hit a dropped connection: %s",
+                        soft_attempt, hard_attempt, remote_filename, exc,
+                    )
+                    if soft_attempt < 3:
+                        self._flush_pool_and_refresh()
+                        time.sleep(2 * soft_attempt)
+                        continue
+                    break
+                except Exception as exc:
+                    rename_exc = exc
+                    logger.warning(
+                        "Rename-based archive move failed for '%s': %s.",
+                        remote_filename, exc,
+                    )
+                    raise RuntimeError(
+                        f"Archive move failed for '{remote_filename}'. "
+                        f"Last error: {rename_exc}"
+                    ) from exc
+
+            if hard_attempt >= 3:
                 break
 
-        # /webclient/Upload is consistently blocked/reset by this network path.
-        # Don't fall back to upload+delete because it only adds retries and
-        # still ends in failure. Surface the rename failure directly.
+            logger.warning(
+                "Rename archive hard-retry %d/3 for '%s' — reconnecting with a "
+                "fresh login after soft retries exhausted. Last error: %s",
+                hard_attempt, remote_filename, rename_exc,
+            )
+            try:
+                self.disconnect()
+            except Exception:
+                pass
+            self._invalidate_folder_cache()
+            self.connect()
+            time.sleep(3 * hard_attempt)
+
         raise RuntimeError(
             f"Archive move failed for '{remote_filename}' after rename retries. "
             f"Last error: {rename_exc}"
@@ -841,20 +917,15 @@ class SFTPHandler:
             remote_filename, row_index, destinations,
         )
 
+        if not self._rename_vs:
+            self._reload_rename_viewstate()
+            _, row_index = self._locate_file_in_data(remote_filename)
+
         last_error = ""
         for new_path in destinations:
-            # Select may flush/reconnect; that resets listing context to root.
-            # Always re-enter /data and use the returned row index.
-            row_index = self._select_file_for_action(
-                remote_filename, row_index=row_index
-            )
-
-            # renameForm uses a separate JSF view root. Never reuse a ViewState
-            # captured before a pool flush / page reload — that yields HTTP 200
-            # with a silent no-op, leaving the file in /data.
-            if not self._rename_vs:
-                self._reload_rename_viewstate()
-                row_index = self._select_file_for_action(remote_filename)
+            # Re-resolve in case a prior soft flush cleared the listing cache.
+            if self._data_html is None:
+                _, row_index = self._locate_file_in_data(remote_filename)
 
             rename_vs = self._rename_vs
             if not rename_vs:
@@ -862,20 +933,24 @@ class SFTPHandler:
                     f"renameForm ViewState not available for '{remote_filename}'."
                 )
 
-            logger.debug(
-                "renameForm submit | dest=%s | row=%d | rename_vs_len=%d",
-                new_path, row_index, len(rename_vs),
+            # Skip the fragile standalone rowSelect AJAX call. Include the
+            # selection fields and execute fileListForm in the same rename
+            # request so JSF applies selection + rename together. Logs showed
+            # navigate POSTs succeeding while rowSelect immediately broke the
+            # socket with Windows FileNotFoundError under a dropped connection.
+            logger.info(
+                "Submitting rename for '%s' → '%s' (row %d, no separate rowSelect)",
+                remote_filename, new_path, row_index,
             )
-            r_rename = self._session.post(
-                _CLIENT_URL,
-                headers=_AJAX_HEADERS,
-                timeout=15,
-                data={
+            r_rename = self._post_ajax(
+                {
                     "javax.faces.partial.ajax": "true",
                     "javax.faces.source": "renameForm:j_id_71:btnRename",
-                    "javax.faces.partial.execute": "renameForm",
+                    # Execute both forms so selection is applied with rename.
+                    "javax.faces.partial.execute": "renameForm fileListForm",
                     "javax.faces.partial.render": (
-                        "renameForm:renamePanel fileListForm messages @widgetVar(navFilesTree)"
+                        "renameForm:renamePanel fileListForm messages "
+                        "@widgetVar(navFilesTree)"
                     ),
                     "renameForm:renameGrid:changedName": new_path,
                     "renameForm:j_id_71:btnRename": "renameForm:j_id_71:btnRename",
@@ -887,6 +962,10 @@ class SFTPHandler:
                     "fileListForm_SUBMIT": "1",
                     "javax.faces.ViewState": rename_vs,
                 },
+                timeout=20,
+                retries=3,
+                label=f"rename[{remote_filename}→{new_path}]",
+                viewstate_attr="_rename_vs",
             )
             logger.debug(
                 "renameForm submit: HTTP %s, %d bytes", r_rename.status_code, len(r_rename.text)
@@ -894,7 +973,6 @@ class SFTPHandler:
             new_vs = self._extract_vs(r_rename.text)
             if new_vs:
                 self._vs = new_vs
-            # Rename response may rotate the rename view's ViewState as well.
             rename_vs_after = self._extract_rename_vs(r_rename.text)
             if rename_vs_after:
                 self._rename_vs = rename_vs_after
@@ -931,25 +1009,27 @@ class SFTPHandler:
                 )
                 continue
 
-            # Listing context may be stale after rename; force a fresh /data check.
+            # If rename with renameForm ViewState was a silent no-op, try once
+            # more with the main page ViewState (some GoAnywhere builds share it).
             remaining: Optional[List[str]] = None
             for verify_attempt in range(1, 6):
                 self._invalidate_folder_cache()
                 try:
                     html_after = self._ajax_navigate_data()
                 except _CONN_ERRORS:
-                    # Verification call can drop on stale sockets right after
-                    # rename submission; reconnect and continue polling.
-                    self.disconnect()
-                    self.connect()
-                    html_after = self._ajax_navigate_data()
+                    self._flush_pool_and_refresh()
+                    try:
+                        html_after = self._ajax_navigate_data()
+                    except _CONN_ERRORS:
+                        self.disconnect()
+                        self.connect()
+                        html_after = self._ajax_navigate_data()
                 if html_after is None:
                     time.sleep(1)
                     continue
                 remaining = [rk for _, rk in self._parse_file_rows(html_after)]
                 if remote_filename not in remaining:
                     break
-                # GoAnywhere can apply the cross-folder move asynchronously.
                 time.sleep(2)
 
             if remaining is None:
@@ -958,13 +1038,57 @@ class SFTPHandler:
                 )
                 continue
             if remote_filename in remaining:
+                # Fallback: retry this destination once using main ViewState.
+                if rename_vs != self._vs and self._vs:
+                    logger.warning(
+                        "Rename to '%s' left file in /data; retrying with main ViewState.",
+                        new_path,
+                    )
+                    r_retry = self._post_ajax(
+                        {
+                            "javax.faces.partial.ajax": "true",
+                            "javax.faces.source": "renameForm:j_id_71:btnRename",
+                            "javax.faces.partial.execute": "@all",
+                            "javax.faces.partial.render": (
+                                "renameForm:renamePanel fileListForm messages "
+                                "@widgetVar(navFilesTree)"
+                            ),
+                            "renameForm:renameGrid:changedName": new_path,
+                            "renameForm:j_id_71:btnRename": "renameForm:j_id_71:btnRename",
+                            "renameForm_SUBMIT": "1",
+                            "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
+                            "fileListForm:j_id_8w_selection": remote_filename,
+                            "fileListForm:j_id_8w_selectedRowKey": remote_filename,
+                            "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
+                            "fileListForm_SUBMIT": "1",
+                            "javax.faces.ViewState": self._vs,
+                        },
+                        timeout=20,
+                        retries=2,
+                        label=f"rename-mainvs[{remote_filename}]",
+                        viewstate_attr="_vs",
+                    )
+                    new_vs = self._extract_vs(r_retry.text)
+                    if new_vs:
+                        self._vs = new_vs
+                    self._invalidate_folder_cache()
+                    html_after = self._ajax_navigate_data()
+                    if html_after is not None:
+                        remaining = [rk for _, rk in self._parse_file_rows(html_after)]
+                        if remote_filename not in remaining:
+                            logger.info(
+                                "'%s' successfully moved to %s (main ViewState).",
+                                remote_filename,
+                                new_path.rsplit("/", 1)[0],
+                            )
+                            return
+
                 last_error = (
                     f"Rename-move attempt to '{new_path}' completed (HTTP {r_rename.status_code}) "
                     f"but '{remote_filename}' is still present in {config.SFTP_DATA_DIR}."
                 )
                 if msg_text:
                     last_error += f" Server message: {msg_text[:200]}"
-                # Next destination candidate needs a live /data selection again.
                 self._invalidate_folder_cache()
                 continue
 
