@@ -5,7 +5,8 @@ import tempfile
 import time
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 import requests
 import urllib3
@@ -16,7 +17,7 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.edge.service import Service as EdgeService
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.support.ui import WebDriverWait
 
 import config
@@ -68,6 +69,153 @@ _AJAX_HEADERS = {
     "Referer":          _CLIENT_URL,
 }
 
+_ROOT_SOURCE       = "j_id_7j:j_id_7k"
+_FILE_TABLE        = "fileListForm:j_id_8w"
+_RENAME_BUTTON     = "renameForm:j_id_71:btnRename"
+_RENAME_NAME_FIELD = "renameForm:renameGrid:changedName"
+_RENAME_RENDER     = "renameForm:renamePanel fileListForm messages @widgetVar(navFilesTree)"
+
+# Archive retry budget. Round 1 is the proactive fresh login at the start of
+# move_to_archive; later rounds are additional hard re-logins. Each round runs
+# soft attempts (socket recycle + page reload) before the next EdgeDriver login.
+_ARCHIVE_LOGIN_ROUNDS   = 2
+_ARCHIVE_SOFT_ATTEMPTS  = 3
+_BROWSER_ARCHIVE_ATTEMPTS = 3
+_MESSAGE_ERROR_TOKENS = ("failed", "error", "not allowed", "not found", "invalid")
+_ADAPTER_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Browsers refuse to let page scripts set these; the browser supplies them.
+_BROWSER_FORBIDDEN_HEADERS = {"origin", "referer", "user-agent", "content-length", "cookie"}
+
+_BROWSER_XHR_SCRIPT = """
+var method = arguments[0], url = arguments[1], body = arguments[2],
+    headers = arguments[3] || {}, timeoutMs = arguments[4];
+var done = arguments[arguments.length - 1];
+try {
+  var xhr = new XMLHttpRequest();
+  xhr.open(method, url, true);
+  xhr.timeout = timeoutMs;
+  Object.keys(headers).forEach(function (name) {
+    try { xhr.setRequestHeader(name, headers[name]); } catch (e) {}
+  });
+  xhr.onload = function () {
+    done({status: xhr.status, text: xhr.responseText || '', url: xhr.responseURL || url,
+          contentType: xhr.getResponseHeader('Content-Type') || ''});
+  };
+  xhr.onerror = function () { done({status: 0, text: '', url: url, error: 'network error'}); };
+  xhr.ontimeout = function () { done({status: 0, text: '', url: url, error: 'timeout'}); };
+  xhr.send(body);
+} catch (e) {
+  done({status: 0, text: '', url: url, error: String(e)});
+}
+"""
+
+# Mirrors the requests login POST: real password in value_hinput, bullets in
+# the display field. The prototype submit() skips onsubmit handlers so page JS
+# cannot overwrite value_hinput with the bullet characters.
+_BROWSER_LOGIN_SCRIPT = """
+var user = arguments[0], password = arguments[1], bullets = arguments[2];
+function field(name) { var els = document.getElementsByName(name); return els.length ? els[0] : null; }
+var userField = field('username');
+var passwordField = field('value_hinput');
+if (!userField || !passwordField) { return 'missing-login-fields'; }
+var form = userField.form || document.getElementById('loginForm');
+if (!form) { return 'missing-login-form'; }
+userField.value = user;
+passwordField.value = password;
+var display = field('value');
+if (display) { display.value = bullets; }
+var otp = field('j_id_1y');
+if (otp) { otp.value = ''; }
+if (!form.querySelector('input[name="loginForm_SUBMIT"]')) {
+  var flag = document.createElement('input');
+  flag.type = 'hidden'; flag.name = 'loginForm_SUBMIT'; flag.value = '1';
+  form.appendChild(flag);
+}
+HTMLFormElement.prototype.submit.call(form);
+return 'submitted';
+"""
+
+
+class _ArchiveFileMissing(RuntimeError):
+    """The file to archive is not listed in the data folder."""
+
+
+class _ArchiveVerifyUnavailable(RuntimeError):
+    """The data-folder listing could not be fetched to confirm a rename."""
+
+
+# Requests exceptions subclass OSError; OSError also covers the raw Windows
+# FileNotFoundError(2) that can escape urllib3 when a proxied socket is torn down.
+_TRANSIENT_HTTP_ERRORS = _CONN_ERRORS + (OSError,)
+_ARCHIVE_RETRYABLE = _TRANSIENT_HTTP_ERRORS + (_ArchiveVerifyUnavailable,)
+
+
+class _BrowserResponse:
+    """Minimal requests.Response stand-in for in-browser XHR results."""
+
+    def __init__(self, status_code: int, text: str, url: str, content_type: str = "") -> None:
+        self.status_code = status_code
+        self.text = text
+        self.content = text.encode("utf-8")
+        self.url = url
+        self.headers = {"Content-Type": content_type}
+
+
+class _BrowserTransport:
+    """
+    Sends WebClient HTTP requests from inside a logged-in Selenium page via
+    XMLHttpRequest, so they carry the browser's own TLS fingerprint, cookies
+    and any F5 ASM hooks on XHR.
+    """
+
+    def __init__(self, driver) -> None:
+        self._driver = driver
+
+    @staticmethod
+    def _browser_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
+        return {
+            name: value
+            for name, value in (headers or {}).items()
+            if name.lower() not in _BROWSER_FORBIDDEN_HEADERS
+        }
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        body: Optional[str],
+        headers: Optional[Dict[str, str]],
+        timeout: int,
+    ) -> _BrowserResponse:
+        try:
+            self._driver.set_script_timeout(timeout + 15)
+            result = self._driver.execute_async_script(
+                _BROWSER_XHR_SCRIPT,
+                method, url, body, self._browser_headers(headers), timeout * 1000,
+            )
+        except (TimeoutException, WebDriverException) as exc:
+            raise requests.exceptions.ConnectionError(
+                f"Browser XHR {method} {url} failed: {exc}"
+            ) from exc
+        if not result or not result.get("status"):
+            error = (result or {}).get("error", "no response")
+            raise requests.exceptions.ConnectionError(
+                f"Browser XHR {method} {url} failed: {error}"
+            )
+        return _BrowserResponse(
+            int(result["status"]),
+            result.get("text") or "",
+            result.get("url") or url,
+            result.get("contentType") or "",
+        )
+
+    def post(self, url: str, data: dict, headers: Optional[Dict[str, str]] = None, timeout: int = 20):
+        return self._send("POST", url, urlencode(data), headers, timeout)
+
+    def get(self, url: str, timeout: int = 20):
+        return self._send("GET", url, None, None, timeout)
+
 
 class SFTPHandler:
     """
@@ -87,6 +235,12 @@ class SFTPHandler:
         self._data_html: Optional[str] = None  # current data-folder listing
         self._connected: bool = False
         self._last_login_error: str = ""
+        # When set, WebClient AJAX/GET traffic goes through a logged-in browser
+        # page instead of the requests session (archive fallback only).
+        self._transport: Optional[_BrowserTransport] = None
+        # True once a rename POST for the current archive move has been sent;
+        # the server may have applied it even if the response was lost.
+        self._archive_submitted: bool = False
 
     # ── internal helpers ──────────────────────────────────────────────────────
 
@@ -137,6 +291,58 @@ class SFTPHandler:
         return message
 
     @staticmethod
+    def _resolve_edge_driver_path() -> str:
+        """Return the configured or first locally installed msedgedriver.exe, or ''."""
+        configured = (getattr(config, "SFTP_EDGE_DRIVER_PATH", "") or "").strip()
+        if configured:
+            return configured
+        candidates = (
+            r"C:\SFTP\edgedriver\msedgedriver.exe",
+            r"C:\WebDriver\msedgedriver.exe",
+            shutil.which("msedgedriver.exe") or "",
+        )
+        return next(
+            (candidate for candidate in candidates if candidate and Path(candidate).is_file()),
+            "",
+        )
+
+    @staticmethod
+    def _new_browser_driver():
+        """Start the configured headless browser (Chrome or local EdgeDriver)."""
+        browser = config.SFTP_BROWSER
+        if browser not in {"chrome", "edge"}:
+            raise RuntimeError(
+                f"Unsupported SFTP_BROWSER '{browser}'. Use 'chrome' or 'edge'."
+            )
+
+        opts = Options() if browser == "chrome" else EdgeOptions()
+        opts.add_argument("--headless=new")
+        opts.add_argument("--no-sandbox")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--ignore-certificate-errors")
+        opts.add_argument("--log-level=3")
+        opts.add_argument(f"--user-agent={_BROWSER_USER_AGENT}")
+        opts.add_experimental_option("excludeSwitches", ["enable-logging"])
+
+        if browser == "chrome":
+            return webdriver.Chrome(options=opts)
+
+        edge_driver_path = SFTPHandler._resolve_edge_driver_path()
+        if not edge_driver_path:
+            raise RuntimeError(
+                "Microsoft Edge is selected, but msedgedriver.exe was not found. "
+                "Install a driver matching the installed Edge version and place it at "
+                r"C:\SFTP\edgedriver\msedgedriver.exe, or set "
+                "SFTP_EDGE_DRIVER_PATH in .env. Selenium Manager was not used "
+                "because this VM cannot reach the driver download site."
+            )
+        logger.info("Using local EdgeDriver: %s", edge_driver_path)
+        return webdriver.Edge(
+            service=EdgeService(executable_path=edge_driver_path),
+            options=opts,
+        )
+
+    @staticmethod
     def _harvest_f5_cookies() -> List[dict]:
         """
         Use a headless Chrome browser to load the GoAnywhere login page,
@@ -145,54 +351,10 @@ class SFTPHandler:
         transfer to requests without changing the F5-bound session identity.
         """
         logger.debug("Launching headless browser to pass F5 WAF JS challenge …")
-        browser = config.SFTP_BROWSER
-        if browser not in {"chrome", "edge"}:
-            raise RuntimeError(
-                f"Unsupported SFTP_BROWSER '{browser}'. Use 'chrome' or 'edge'."
-            )
 
         last_support_id = ""
         for attempt in range(1, 4):
-            opts = Options() if browser == "chrome" else EdgeOptions()
-            opts.add_argument("--headless=new")
-            opts.add_argument("--no-sandbox")
-            opts.add_argument("--disable-dev-shm-usage")
-            opts.add_argument("--ignore-certificate-errors")
-            opts.add_argument("--log-level=3")
-            opts.add_argument(f"--user-agent={_BROWSER_USER_AGENT}")
-            opts.add_experimental_option("excludeSwitches", ["enable-logging"])
-
-            if browser == "chrome":
-                driver = webdriver.Chrome(options=opts)
-            else:
-                edge_driver_path = config.SFTP_EDGE_DRIVER_PATH.strip()
-                if not edge_driver_path:
-                    edge_driver_candidates = (
-                        r"C:\SFTP\edgedriver\msedgedriver.exe",
-                        r"C:\WebDriver\msedgedriver.exe",
-                        shutil.which("msedgedriver.exe") or "",
-                    )
-                    edge_driver_path = next(
-                        (
-                            candidate
-                            for candidate in edge_driver_candidates
-                            if candidate and Path(candidate).is_file()
-                        ),
-                        "",
-                    )
-                if not edge_driver_path:
-                    raise RuntimeError(
-                        "Microsoft Edge is selected, but msedgedriver.exe was not found. "
-                        "Install a driver matching the installed Edge version and place it at "
-                        r"C:\SFTP\edgedriver\msedgedriver.exe, or set "
-                        "SFTP_EDGE_DRIVER_PATH in .env. Selenium Manager was not used "
-                        "because this VM cannot reach the driver download site."
-                    )
-                logger.info("Using local EdgeDriver: %s", edge_driver_path)
-                driver = webdriver.Edge(
-                    service=EdgeService(executable_path=edge_driver_path),
-                    options=opts,
-                )
+            driver = SFTPHandler._new_browser_driver()
             try:
                 driver.get(_LOGIN_URL)
                 # Wait until the real JSF login form is present (ViewState input)
@@ -345,21 +507,21 @@ class SFTPHandler:
         Returns the inner HTML of fileListForm on success, None on failure.
         """
         for attempt in range(1, 4):
-            r_root = self._session.post(
-                _CLIENT_URL,
-                headers=_AJAX_HEADERS,
-                timeout=15,
-                data={
+            r_root = self._post_ajax(
+                {
                     "javax.faces.partial.ajax":    "true",
-                    "javax.faces.source":          "j_id_7j:j_id_7k",
+                    "javax.faces.source":          _ROOT_SOURCE,
                     "javax.faces.partial.execute": "@all",
                     "javax.faces.partial.render":  (
                         "fileListForm breadcrumbForm toolBarForm specialFooterUploader"
                     ),
-                    "j_id_7j:j_id_7k":            "j_id_7j:j_id_7k",
+                    _ROOT_SOURCE:                  _ROOT_SOURCE,
                     "j_id_7j_SUBMIT":              "1",
                     "javax.faces.ViewState":       self._vs,
                 },
+                timeout=15,
+                retries=2,
+                label="rootListing",
             )
             root_vs = self._extract_vs(r_root.text)
             if root_vs:
@@ -392,7 +554,24 @@ class SFTPHandler:
         the server returns an empty listing when already inside the folder.
 
         Step B: click into the data folder using the cached row index.
+
+        A dropped connection is not replayed in place (the folder click may
+        already have been applied server-side); instead the page is reloaded,
+        which resets the listing to home, and the navigation runs once more.
         """
+        if self._data_html is not None:
+            return self._data_html
+        try:
+            return self._ajax_navigate_data_once()
+        except _TRANSIENT_HTTP_ERRORS as exc:
+            logger.warning(
+                "Data-folder navigation dropped (%s); reloading WebClient and retrying once.",
+                exc,
+            )
+            self._flush_pool_and_refresh()
+            return self._ajax_navigate_data_once()
+
+    def _ajax_navigate_data_once(self) -> Optional[str]:
         if self._data_html is not None:
             return self._data_html
 
@@ -443,14 +622,11 @@ class SFTPHandler:
                 return None
             logger.debug("Resolved '%s' folder at row index %d.", target_folder, self._data_row_index)
 
-        nav_data_src = f"fileListForm:j_id_8w:{self._data_row_index}:{_NAV_ROW_SUFFIX}"
+        nav_data_src = f"{_FILE_TABLE}:{self._data_row_index}:{_NAV_ROW_SUFFIX}"
 
         # ── Step B: click into the data folder ──────────────────────────────
-        r = self._session.post(
-            _CLIENT_URL,
-            headers=_AJAX_HEADERS,
-            timeout=15,
-            data={
+        r = self._post_ajax(
+            {
                 "javax.faces.partial.ajax":    "true",
                 "javax.faces.source":          nav_data_src,
                 "javax.faces.partial.execute": "@all",
@@ -459,6 +635,9 @@ class SFTPHandler:
                 "fileListForm_SUBMIT":         "1",
                 "javax.faces.ViewState":       self._vs,
             },
+            timeout=15,
+            retries=1,
+            label="navigateData",
         )
         cdata = re.search(
             r'<update id="fileListForm"><!\[CDATA\[(.*?)\]\]>',
@@ -519,30 +698,69 @@ class SFTPHandler:
         Drop half-open pooled sockets and remount adapters.
 
         Does not touch ViewState or folder cache — safe for in-place AJAX
-        retries when only the TCP connection is dead.
+        retries when only the TCP connection is dead. No-op while traffic is
+        routed through the browser transport.
         """
-        _retry = Retry(
-            total=3, read=3, connect=3,
-            backoff_factor=0.5, allowed_methods=False, raise_on_status=False,
-        )
+        if self._transport is not None or self._session is None:
+            return
         try:
             self._session.close()
         except Exception:
             pass
+        self._mount_http_adapters()
+
+    def _mount_http_adapters(self) -> None:
+        # Read/response failures are only replayed for idempotent methods: a
+        # JSF POST replayed at the socket layer can re-run an action the server
+        # already applied. POSTs are retried by _post_ajax and the archive loop,
+        # which re-check folder state first. Connection-setup failures are
+        # still retried for every method.
+        _retry = Retry(
+            total=3, read=3, connect=3,
+            backoff_factor=0.5, allowed_methods=_ADAPTER_RETRY_METHODS,
+            raise_on_status=False,
+        )
         self._session.mount("https://", HTTPAdapter(max_retries=_retry))
         self._session.mount("http://", HTTPAdapter(max_retries=_retry))
 
-    def _flush_pool_and_refresh(self) -> None:
-        """Replace adapters (flushes socket pool, preserves cookies) then refresh ViewStates."""
-        self._recycle_http_adapters()
-        rwc = self._session.get(_CLIENT_URL, timeout=15)
+    def _http_post(self, data: dict, *, timeout: int, headers: Optional[dict] = None):
+        if self._transport is not None:
+            return self._transport.post(
+                _CLIENT_URL, data=data, headers=headers or _AJAX_HEADERS, timeout=timeout,
+            )
+        return self._session.post(
+            _CLIENT_URL, headers=headers or _AJAX_HEADERS, timeout=timeout, data=data,
+        )
+
+    def _http_get(self, url: str, *, timeout: int):
+        if self._transport is not None:
+            return self._transport.get(url, timeout=timeout)
+        return self._session.get(url, timeout=timeout)
+
+    def _reload_client_page(self) -> None:
+        """GET WebClient.xhtml and refresh both ViewStates."""
+        rwc = self._http_get(_CLIENT_URL, timeout=15)
         # Force full body read so urllib3 does not keep a broken socket around.
         _ = rwc.content
         # A fresh WebClient.xhtml load resets the UI to the home/root listing.
         # Any previously cached /data navigation is therefore invalid.
         self._invalidate_folder_cache()
         self._apply_viewstates_from_page(rwc.text)
+
+    def _flush_pool_and_refresh(self) -> None:
+        """Replace adapters (flushes socket pool, preserves cookies) then refresh ViewStates."""
+        self._recycle_http_adapters()
+        self._reload_client_page()
         logger.debug("Connection pool flushed. ViewStates refreshed; data-folder cache cleared.")
+
+    def _soft_recover(self) -> None:
+        """Socket recycle + page reload without a new login. Never raises on transient errors."""
+        try:
+            self._flush_pool_and_refresh()
+        except _TRANSIENT_HTTP_ERRORS as exc:
+            logger.warning("Soft recovery page reload failed: %s", exc)
+            self._recycle_http_adapters()
+            self._invalidate_folder_cache()
 
     def _post_ajax(
         self,
@@ -571,16 +789,11 @@ class SFTPHandler:
                     getattr(self, viewstate_attr, None) or self._vs
                 )
             try:
-                response = self._session.post(
-                    _CLIENT_URL,
-                    headers=_AJAX_HEADERS,
-                    timeout=timeout,
-                    data=payload,
-                )
+                response = self._http_post(payload, timeout=timeout)
                 # Eagerly materialize body while the socket is still alive.
                 _ = response.content
                 return response
-            except _CONN_ERRORS as exc:
+            except _TRANSIENT_HTTP_ERRORS as exc:
                 last_exc = exc
                 logger.warning(
                     "%s connection dropped (attempt %d/%d): %s",
@@ -601,78 +814,77 @@ class SFTPHandler:
         html = self._ajax_navigate_data()
         if html is None:
             raise RuntimeError("Could not refresh file listing before move.")
-        rows = self._parse_file_rows(html)
-        row_index = next((ri for ri, rk in rows if rk == remote_filename), None)
+        row_index = self._find_row_index(html, remote_filename)
         if row_index is None:
-            raise FileNotFoundError(
+            raise _ArchiveFileMissing(
                 f"File '{remote_filename}' not found in {config.SFTP_DATA_DIR}. "
-                f"Available: {[rk for _, rk in rows]}"
+                f"Available: {[rk for _, rk in self._parse_file_rows(html)]}"
             )
         return html, row_index
 
-    def _select_file_for_action(
-        self,
-        remote_filename: str,
-        row_index: Optional[int] = None,
-    ) -> int:
-        """
-        Select a file row so subsequent actions target the right entry.
+    @staticmethod
+    def _find_row_index(html: str, remote_filename: str) -> Optional[int]:
+        return next(
+            (ri for ri, rk in SFTPHandler._parse_file_rows(html) if rk == remote_filename),
+            None,
+        )
 
-        Returns the row index actually used. Soft-retries connection drops via
-        pool flush + re-entering /data (no EdgeDriver re-login here).
+    @staticmethod
+    def _selection_fields(remote_filename: str, row_index: int) -> Dict[str, str]:
         """
-        if row_index is None or self._data_html is None:
-            _, row_index = self._locate_file_in_data(remote_filename)
-
-        select_data = {
-            "javax.faces.partial.ajax": "true",
-            "javax.faces.source": "fileListForm:j_id_8w",
-            "javax.faces.partial.execute": "fileListForm:j_id_8w",
-            "javax.faces.partial.render": "toolBarForm messages fileListForm",
-            "javax.faces.behavior.event": "rowSelect",
-            "javax.faces.partial.event": "rowSelect",
-            "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
-            "fileListForm:j_id_8w_selection": remote_filename,
-            "fileListForm:j_id_8w_selectedRowKey": remote_filename,
-            "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
-            "fileListForm_SUBMIT": "1",
-            "javax.faces.ViewState": self._vs,
+        DataTable selection params for fileListForm. Sent inside the action
+        request itself (with fileListForm in partial.execute) so JSF applies
+        the selection in the same lifecycle; there is deliberately no separate
+        row-selection AJAX call, which the F5/proxy kept tearing down.
+        """
+        return {
+            f"{_FILE_TABLE}_instantSelectedRowKey": remote_filename,
+            f"{_FILE_TABLE}_selection":             remote_filename,
+            f"{_FILE_TABLE}_selectedRowKey":        remote_filename,
+            f"{_FILE_TABLE}_selectedRowIndex":      str(row_index),
+            "fileListForm_SUBMIT":                  "1",
         }
-        try:
-            r_sel = self._post_ajax(
-                select_data,
-                timeout=15,
-                retries=3,
-                label=f"rowSelect[{remote_filename}]",
-                viewstate_attr="_vs",
-            )
-        except _CONN_ERRORS:
-            # Socket recycle was not enough; refresh page state and re-enter /data.
-            self._flush_pool_and_refresh()
-            _, row_index = self._locate_file_in_data(remote_filename)
-            select_data["fileListForm:j_id_8w_selectedRowIndex"] = str(row_index)
-            select_data["javax.faces.ViewState"] = self._vs
-            r_sel = self._post_ajax(
-                select_data,
-                timeout=15,
-                retries=2,
-                label=f"rowSelect-retry[{remote_filename}]",
-                viewstate_attr="_vs",
-            )
 
-        new_vs = self._extract_vs(r_sel.text)
-        if new_vs:
-            self._vs = new_vs
-        logger.debug("rowSelect: HTTP %s", r_sel.status_code)
-        return row_index
+    @staticmethod
+    def _build_rename_payload(
+        remote_filename: str,
+        new_path: str,
+        row_index: int,
+        viewstate: str,
+        execute: str = "renameForm fileListForm",
+    ) -> Dict[str, str]:
+        """renameForm submit that moves *remote_filename* to *new_path*."""
+        payload = {
+            "javax.faces.partial.ajax":    "true",
+            "javax.faces.source":          _RENAME_BUTTON,
+            "javax.faces.partial.execute": execute,
+            "javax.faces.partial.render":  _RENAME_RENDER,
+            _RENAME_NAME_FIELD:            new_path,
+            _RENAME_BUTTON:                _RENAME_BUTTON,
+            "renameForm_SUBMIT":           "1",
+        }
+        payload.update(SFTPHandler._selection_fields(remote_filename, row_index))
+        payload["javax.faces.ViewState"] = viewstate
+        return payload
+
+    @staticmethod
+    def _server_message_text(response_text: str) -> str:
+        """Plain text of the <update id="messages"> block of a JSF partial response."""
+        msg_cdata = re.search(
+            r'<update id="messages"><!\[CDATA\[(.*?)\]\]>', response_text, re.DOTALL
+        )
+        if not msg_cdata:
+            return ""
+        return " ".join(re.sub(r"<[^>]+>", " ", msg_cdata.group(1)).split())
+
+    @staticmethod
+    def _message_indicates_error(message: str) -> bool:
+        lowered = message.lower()
+        return bool(message) and any(token in lowered for token in _MESSAGE_ERROR_TOKENS)
 
     def _reload_rename_viewstate(self) -> None:
         """Pull a fresh renameForm ViewState without assuming current folder context."""
-        rwc = self._session.get(_CLIENT_URL, timeout=15)
-        _ = rwc.content
-        # GET WebClient.xhtml resets listing context to home/root.
-        self._invalidate_folder_cache()
-        self._apply_viewstates_from_page(rwc.text)
+        self._reload_client_page()
         if not self._rename_vs:
             raise RuntimeError("renameForm ViewState not available after page refresh.")
 
@@ -694,13 +906,7 @@ class SFTPHandler:
         # listing already work through them. The archive Upload request has
         # its own direct-connection fallback if the proxy resets it.
         self._session.proxies = {"https": None, "http": None}
-        _retry = Retry(
-            total=3, read=3, connect=3,
-            backoff_factor=0.5, allowed_methods=False, raise_on_status=False,
-        )
-        _adapter = HTTPAdapter(max_retries=_retry)
-        self._session.mount("https://", _adapter)
-        self._session.mount("http://", _adapter)
+        self._mount_http_adapters()
         if not self._login():
             raise RuntimeError(self._last_login_error or (
                 "GoAnywhere WebClient login failed – "
@@ -841,75 +1047,257 @@ class SFTPHandler:
 
     def move_to_archive(self, remote_filename: str, local_path: Path) -> None:
         """
-        Archive *remote_filename*.
+        Archive *remote_filename* by renaming it to <SFTP_ARCHIVE_DIR>/<filename>.
 
-        Primary: renameForm move to /archive/<filename> — a small JSF AJAX
-        request that the F5/proxy allows.
-        Soft-retries connection drops with a pool flush first; only then does a
-        full EdgeDriver re-login. Upload fallback stays disabled on this path.
+        1. Fresh WebClient login: the session that lived through the Zoho
+           phase is discarded rather than reused.
+        2. renameForm AJAX submit carrying the file selection itself (no
+           separate row-selection request). Dropped connections are soft-retried
+           (socket recycle + page reload) before one more fresh login.
+        3. If the requests path cannot finish, the same rename runs from a
+           headless browser logged in to WebClient.
+
+        *local_path* is unused: the /webclient/Upload fallback stays disabled
+        because the F5 blocks it.
         """
         if not self._connected:
             raise RuntimeError("Not connected. Call connect() first.")
 
-        # Flush stale sockets left by the file download and refresh ViewStates.
-        self._flush_pool_and_refresh()
-
-        rename_exc: Optional[Exception] = None
-        for hard_attempt in range(1, 4):
-            # Soft attempts: pool flush only (no EdgeDriver). The rowSelect
-            # endpoint is especially flaky after Zoho; rename itself often
-            # succeeds once sockets are replaced.
-            for soft_attempt in range(1, 4):
-                try:
-                    self._rename_to_archive(remote_filename)
-                    return
-                except _CONN_ERRORS as exc:
-                    rename_exc = exc
-                    logger.warning(
-                        "Rename archive soft-retry %d/3 (hard %d/3) for '%s' "
-                        "hit a dropped connection: %s",
-                        soft_attempt, hard_attempt, remote_filename, exc,
-                    )
-                    if soft_attempt < 3:
-                        self._flush_pool_and_refresh()
-                        time.sleep(2 * soft_attempt)
-                        continue
-                    break
-                except Exception as exc:
-                    rename_exc = exc
-                    logger.warning(
-                        "Rename-based archive move failed for '%s': %s.",
-                        remote_filename, exc,
-                    )
-                    raise RuntimeError(
-                        f"Archive move failed for '{remote_filename}'. "
-                        f"Last error: {rename_exc}"
-                    ) from exc
-
-            if hard_attempt >= 3:
-                break
-
+        self._archive_submitted = False
+        try:
+            requests_error = self._archive_via_requests(remote_filename)
+            if requests_error is None:
+                return
             logger.warning(
-                "Rename archive hard-retry %d/3 for '%s' — reconnecting with a "
-                "fresh login after soft retries exhausted. Last error: %s",
-                hard_attempt, remote_filename, rename_exc,
+                "Requests-based archive of '%s' did not complete (%s); "
+                "falling back to a browser-driven rename.",
+                remote_filename, requests_error,
             )
             try:
-                self.disconnect()
+                self._archive_via_browser(remote_filename)
+                return
+            except _ArchiveFileMissing:
+                raise
+            except Exception as exc:
+                browser_error = f"{type(exc).__name__}: {exc}"
+                logger.error(
+                    "Browser archive fallback failed for '%s': %s",
+                    remote_filename, browser_error,
+                )
+            raise RuntimeError(
+                f"Archive move failed for '{remote_filename}'. "
+                f"Requests path: {requests_error}. Browser fallback: {browser_error}"
+            )
+        except _ArchiveFileMissing as exc:
+            raise RuntimeError(
+                f"Archive move failed for '{remote_filename}'. {exc}"
+            ) from exc
+        finally:
+            self._archive_submitted = False
+            if not self._connected:
+                self._reconnect_quietly()
+
+    def _archive_via_requests(self, remote_filename: str) -> Optional[str]:
+        """Run the rename over requests. Returns None on success, else the last error."""
+        last_error = ""
+        for login_round in range(1, _ARCHIVE_LOGIN_ROUNDS + 1):
+            reason = (
+                "discarding the post-Zoho session"
+                if login_round == 1
+                else f"soft retries exhausted, re-login {login_round}/{_ARCHIVE_LOGIN_ROUNDS}"
+            )
+            if not self._fresh_login(reason):
+                return f"fresh login failed: {self._last_login_error or 'unknown error'}"
+
+            for soft_attempt in range(1, _ARCHIVE_SOFT_ATTEMPTS + 1):
+                try:
+                    self._rename_to_archive(remote_filename)
+                    return None
+                except _ArchiveFileMissing:
+                    raise
+                except _ARCHIVE_RETRYABLE as exc:
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning(
+                        "Archive rename for '%s' hit a transient failure "
+                        "(soft %d/%d, login %d/%d): %s",
+                        remote_filename, soft_attempt, _ARCHIVE_SOFT_ATTEMPTS,
+                        login_round, _ARCHIVE_LOGIN_ROUNDS, last_error,
+                    )
+                    if soft_attempt < _ARCHIVE_SOFT_ATTEMPTS:
+                        time.sleep(2 * soft_attempt)
+                        self._soft_recover()
+                except Exception as exc:
+                    # The server or F5 refused/ignored the rename; another
+                    # requests login will not change that, the browser might.
+                    return f"{type(exc).__name__}: {exc}"
+        return last_error or "rename retries exhausted"
+
+    def _fresh_login(self, reason: str) -> bool:
+        """disconnect() + connect(). Returns False (and logs) if the login fails."""
+        logger.info("[%s] Fresh WebClient login for archive (%s).", _CONNECTION_NAME, reason)
+        try:
+            self.disconnect()
+        except Exception:
+            pass
+        self._vs = ""
+        self._rename_vs = ""
+        self._invalidate_folder_cache()
+        try:
+            self.connect()
+        except Exception as exc:
+            self._connected = False
+            self._last_login_error = str(exc)
+            logger.error("Fresh WebClient login failed: %s", exc)
+            return False
+        return True
+
+    def _reconnect_quietly(self) -> None:
+        """Best-effort reconnect so later list/download calls still have a session."""
+        try:
+            self.connect()
+        except Exception as exc:
+            logger.error("Could not re-establish the WebClient session after archiving: %s", exc)
+
+    def _archive_via_browser(self, remote_filename: str) -> None:
+        """
+        Fallback: log a headless browser in to WebClient and run the same
+        rename/verify sequence through in-page XMLHttpRequest calls.
+        """
+        logger.info("Starting browser-driven archive move for '%s' …", remote_filename)
+        driver = self._new_browser_driver()
+        saved_viewstates = (self._vs, self._rename_vs)
+        try:
+            self._browser_login(driver)
+            self._transport = _BrowserTransport(driver)
+            self._vs = ""
+            self._rename_vs = ""
+            self._invalidate_folder_cache()
+
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, _BROWSER_ARCHIVE_ATTEMPTS + 1):
+                try:
+                    if not self._vs:
+                        self._reload_client_page()
+                        if not self._vs:
+                            raise RuntimeError(
+                                "Browser WebClient page did not expose a ViewState."
+                            )
+                    self._rename_to_archive(remote_filename)
+                    logger.info("'%s' archived via browser fallback.", remote_filename)
+                    return
+                except _ARCHIVE_RETRYABLE as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "Browser archive attempt %d/%d for '%s' hit a transient failure: %s",
+                        attempt, _BROWSER_ARCHIVE_ATTEMPTS, remote_filename, exc,
+                    )
+                    if attempt < _BROWSER_ARCHIVE_ATTEMPTS:
+                        time.sleep(2 * attempt)
+                        self._soft_recover()
+            raise RuntimeError(f"browser rename retries exhausted: {last_exc}")
+        finally:
+            self._transport = None
+            self._vs, self._rename_vs = saved_viewstates
+            self._invalidate_folder_cache()
+            try:
+                driver.quit()
             except Exception:
                 pass
-            self._invalidate_folder_cache()
-            self.connect()
-            time.sleep(3 * hard_attempt)
 
-        raise RuntimeError(
-            f"Archive move failed for '{remote_filename}' after rename retries. "
-            f"Last error: {rename_exc}"
-        )
+    @staticmethod
+    def _browser_has_client(driver) -> bool:
+        return bool(driver.find_elements("id", "fileListForm"))
+
+    def _browser_wait_for_client(self, driver, timeout: int) -> bool:
+        """Wait until the browser shows the WebClient file list (or an F5 rejection)."""
+        try:
+            WebDriverWait(
+                driver, timeout, ignored_exceptions=(WebDriverException,)
+            ).until(
+                lambda d: self._browser_has_client(d) or "Request Rejected" in d.page_source
+            )
+        except TimeoutException:
+            return False
+        return self._browser_has_client(driver)
+
+    def _browser_adopt_session_cookies(self, driver) -> bool:
+        """Copy the requests session cookies into the browser and open WebClient."""
+        if self._session is None or not self._connected:
+            return False
+        try:
+            for cookie in self._session.cookies:
+                entry = {"name": cookie.name, "value": cookie.value, "path": cookie.path or "/"}
+                if cookie.secure:
+                    entry["secure"] = True
+                try:
+                    driver.add_cookie(entry)
+                except WebDriverException as exc:
+                    logger.debug("Browser refused cookie %s: %s", cookie.name, exc)
+            driver.get(_CLIENT_URL)
+        except WebDriverException as exc:
+            logger.warning("Could not open WebClient with session cookies: %s", exc)
+            return False
+        return self._browser_wait_for_client(driver, 30)
+
+    def _browser_login(self, driver) -> None:
+        """Log *driver* in to WebClient and leave it on WebClient.xhtml."""
+        driver.set_page_load_timeout(60)
+        driver.get(_LOGIN_URL)
+        try:
+            WebDriverWait(driver, 30, ignored_exceptions=(WebDriverException,)).until(
+                lambda d: d.find_elements("name", "username") or self._browser_has_client(d)
+            )
+        except TimeoutException:
+            support_id = self._extract_f5_support_id(driver.page_source)
+            raise RuntimeError(
+                "Browser could not load the GoAnywhere login form"
+                + (f" (F5 support ID: {support_id})" if support_id else "")
+                + "."
+            )
+
+        if not self._browser_has_client(driver):
+            outcome = driver.execute_script(
+                _BROWSER_LOGIN_SCRIPT, config.SFTP_USERNAME, config.SFTP_PASSWORD, _BULLETS,
+            )
+            logged_in = outcome == "submitted" and self._browser_wait_for_client(driver, 45)
+            if not logged_in:
+                logger.warning(
+                    "Browser form login did not reach WebClient (%s); "
+                    "trying the requests session cookies.",
+                    outcome,
+                )
+                if not self._browser_adopt_session_cookies(driver):
+                    support_id = self._extract_f5_support_id(driver.page_source)
+                    raise RuntimeError(
+                        f"Browser WebClient login failed ({outcome})"
+                        + (f"; F5 support ID: {support_id}" if support_id else "")
+                        + "."
+                    )
+
+        if "WebClient.xhtml" not in driver.current_url:
+            driver.get(_CLIENT_URL)
+        if not self._browser_wait_for_client(driver, 30):
+            raise RuntimeError("Browser login did not reach the WebClient file list.")
+        logger.info("[%s] Browser WebClient login successful.", _CONNECTION_NAME)
 
     def _rename_to_archive(self, remote_filename: str) -> None:
-        """Move *remote_filename* to the archive folder via the renameForm dialog."""
-        _, row_index = self._locate_file_in_data(remote_filename)
+        """
+        Move *remote_filename* to the archive folder via the renameForm submit.
+
+        Each destination is tried with the renameForm ViewState first and, if
+        the server answers but the file is still in the data folder, once more
+        with the main ViewState and ``@all`` execute. Transient failures raise
+        an ``_ARCHIVE_RETRYABLE`` error; refused/ignored renames raise
+        RuntimeError.
+        """
+        row_index = self._row_for_archive(remote_filename)
+        if row_index is None:
+            return
+        if not self._rename_vs:
+            self._reload_rename_viewstate()
+            row_index = self._row_for_archive(remote_filename)
+            if row_index is None:
+                return
 
         destinations = self._archive_destinations(remote_filename)
         logger.info(
@@ -917,189 +1305,138 @@ class SFTPHandler:
             remote_filename, row_index, destinations,
         )
 
-        if not self._rename_vs:
-            self._reload_rename_viewstate()
-            _, row_index = self._locate_file_in_data(remote_filename)
-
+        variants = (
+            ("_rename_vs", "renameForm fileListForm", "renameForm ViewState"),
+            ("_vs", "@all", "main ViewState"),
+        )
         last_error = ""
         for new_path in destinations:
-            # Re-resolve in case a prior soft flush cleared the listing cache.
-            if self._data_html is None:
-                _, row_index = self._locate_file_in_data(remote_filename)
-
-            rename_vs = self._rename_vs
-            if not rename_vs:
-                raise RuntimeError(
-                    f"renameForm ViewState not available for '{remote_filename}'."
-                )
-
-            # Skip the fragile standalone rowSelect AJAX call. Include the
-            # selection fields and execute fileListForm in the same rename
-            # request so JSF applies selection + rename together. Logs showed
-            # navigate POSTs succeeding while rowSelect immediately broke the
-            # socket with Windows FileNotFoundError under a dropped connection.
-            logger.info(
-                "Submitting rename for '%s' → '%s' (row %d, no separate rowSelect)",
-                remote_filename, new_path, row_index,
-            )
-            r_rename = self._post_ajax(
-                {
-                    "javax.faces.partial.ajax": "true",
-                    "javax.faces.source": "renameForm:j_id_71:btnRename",
-                    # Execute both forms so selection is applied with rename.
-                    "javax.faces.partial.execute": "renameForm fileListForm",
-                    "javax.faces.partial.render": (
-                        "renameForm:renamePanel fileListForm messages "
-                        "@widgetVar(navFilesTree)"
-                    ),
-                    "renameForm:renameGrid:changedName": new_path,
-                    "renameForm:j_id_71:btnRename": "renameForm:j_id_71:btnRename",
-                    "renameForm_SUBMIT": "1",
-                    "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
-                    "fileListForm:j_id_8w_selection": remote_filename,
-                    "fileListForm:j_id_8w_selectedRowKey": remote_filename,
-                    "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
-                    "fileListForm_SUBMIT": "1",
-                    "javax.faces.ViewState": rename_vs,
-                },
-                timeout=20,
-                retries=3,
-                label=f"rename[{remote_filename}→{new_path}]",
-                viewstate_attr="_rename_vs",
-            )
-            logger.debug(
-                "renameForm submit: HTTP %s, %d bytes", r_rename.status_code, len(r_rename.text)
-            )
-            new_vs = self._extract_vs(r_rename.text)
-            if new_vs:
-                self._vs = new_vs
-            rename_vs_after = self._extract_rename_vs(r_rename.text)
-            if rename_vs_after:
-                self._rename_vs = rename_vs_after
-
-            msg_text = ""
-            msg_cdata = re.search(
-                r'<update id="messages"><!\[CDATA\[(.*?)\]\]>', r_rename.text, re.DOTALL
-            )
-            if msg_cdata:
-                msg_text = " ".join(re.sub(r"<[^>]+>", " ", msg_cdata.group(1)).split())
-                if msg_text:
-                    logger.info("Server message after rename to '%s': %s", new_path, msg_text[:200])
-
-            rejection_msg = self._f5_rejection_message(
-                r_rename, "GoAnywhere rename archive submission"
-            )
-            if rejection_msg:
-                last_error = rejection_msg
-                continue
-            if r_rename.status_code >= 400:
-                last_error = (
-                    f"Rename-move attempt to '{new_path}' failed with "
-                    f"HTTP {r_rename.status_code}."
-                )
-                continue
-            msg_lower = msg_text.lower()
-            if msg_text and any(
-                token in msg_lower
-                for token in ("failed", "error", "not allowed", "not found", "invalid")
-            ):
-                last_error = (
-                    f"Rename-move attempt to '{new_path}' returned server error text: "
-                    f"{msg_text[:200]}"
-                )
-                continue
-
-            # If rename with renameForm ViewState was a silent no-op, try once
-            # more with the main page ViewState (some GoAnywhere builds share it).
-            remaining: Optional[List[str]] = None
-            for verify_attempt in range(1, 6):
-                self._invalidate_folder_cache()
-                try:
-                    html_after = self._ajax_navigate_data()
-                except _CONN_ERRORS:
-                    self._flush_pool_and_refresh()
-                    try:
-                        html_after = self._ajax_navigate_data()
-                    except _CONN_ERRORS:
-                        self.disconnect()
-                        self.connect()
-                        html_after = self._ajax_navigate_data()
-                if html_after is None:
-                    time.sleep(1)
+            for vs_attr, execute, vs_label in variants:
+                viewstate = getattr(self, vs_attr)
+                if not viewstate:
                     continue
-                remaining = [rk for _, rk in self._parse_file_rows(html_after)]
-                if remote_filename not in remaining:
-                    break
-                time.sleep(2)
-
-            if remaining is None:
-                last_error = (
-                    f"Could not verify move for '{remote_filename}' after '{new_path}'."
+                logger.info(
+                    "Submitting rename for '%s' → '%s' (row %d, %s, execute=%s)",
+                    remote_filename, new_path, row_index, vs_label, execute,
                 )
-                continue
-            if remote_filename in remaining:
-                # Fallback: retry this destination once using main ViewState.
-                if rename_vs != self._vs and self._vs:
-                    logger.warning(
-                        "Rename to '%s' left file in /data; retrying with main ViewState.",
-                        new_path,
-                    )
-                    r_retry = self._post_ajax(
-                        {
-                            "javax.faces.partial.ajax": "true",
-                            "javax.faces.source": "renameForm:j_id_71:btnRename",
-                            "javax.faces.partial.execute": "@all",
-                            "javax.faces.partial.render": (
-                                "renameForm:renamePanel fileListForm messages "
-                                "@widgetVar(navFilesTree)"
-                            ),
-                            "renameForm:renameGrid:changedName": new_path,
-                            "renameForm:j_id_71:btnRename": "renameForm:j_id_71:btnRename",
-                            "renameForm_SUBMIT": "1",
-                            "fileListForm:j_id_8w_instantSelectedRowKey": remote_filename,
-                            "fileListForm:j_id_8w_selection": remote_filename,
-                            "fileListForm:j_id_8w_selectedRowKey": remote_filename,
-                            "fileListForm:j_id_8w_selectedRowIndex": str(row_index),
-                            "fileListForm_SUBMIT": "1",
-                            "javax.faces.ViewState": self._vs,
-                        },
-                        timeout=20,
-                        retries=2,
-                        label=f"rename-mainvs[{remote_filename}]",
-                        viewstate_attr="_vs",
-                    )
-                    new_vs = self._extract_vs(r_retry.text)
-                    if new_vs:
-                        self._vs = new_vs
-                    self._invalidate_folder_cache()
-                    html_after = self._ajax_navigate_data()
-                    if html_after is not None:
-                        remaining = [rk for _, rk in self._parse_file_rows(html_after)]
-                        if remote_filename not in remaining:
-                            logger.info(
-                                "'%s' successfully moved to %s (main ViewState).",
-                                remote_filename,
-                                new_path.rsplit("/", 1)[0],
-                            )
-                            return
-
-                last_error = (
-                    f"Rename-move attempt to '{new_path}' completed (HTTP {r_rename.status_code}) "
-                    f"but '{remote_filename}' is still present in {config.SFTP_DATA_DIR}."
+                self._archive_submitted = True
+                response = self._post_ajax(
+                    self._build_rename_payload(
+                        remote_filename, new_path, row_index, viewstate, execute,
+                    ),
+                    timeout=20,
+                    retries=1,
+                    label=f"rename[{remote_filename}→{new_path}, {vs_label}]",
+                    viewstate_attr=vs_attr,
                 )
+                logger.debug(
+                    "renameForm submit: HTTP %s, %d bytes",
+                    response.status_code, len(response.text),
+                )
+                new_vs = self._extract_vs(response.text)
+                if new_vs:
+                    self._vs = new_vs
+                rename_vs_after = self._extract_rename_vs(response.text)
+                if rename_vs_after:
+                    self._rename_vs = rename_vs_after
+
+                msg_text = self._server_message_text(response.text)
                 if msg_text:
-                    last_error += f" Server message: {msg_text[:200]}"
-                self._invalidate_folder_cache()
-                continue
+                    log = logger.warning if self._message_indicates_error(msg_text) else logger.info
+                    log("Server message after rename to '%s': %s", new_path, msg_text[:200])
+                rejection = self._f5_rejection_message(
+                    response, "GoAnywhere rename archive submission"
+                )
 
-            logger.info(
-                "'%s' successfully moved to %s.",
-                remote_filename,
-                new_path.rsplit("/", 1)[0],
-            )
-            return
+                # Judge by the listing, not the response: a replayed submit can
+                # report an error for a rename the first attempt already applied.
+                still_present = self._file_still_in_data(remote_filename)
+                if still_present is False:
+                    logger.info(
+                        "'%s' successfully moved to %s (%s).",
+                        remote_filename, new_path.rsplit("/", 1)[0], vs_label,
+                    )
+                    return
+                if still_present is None:
+                    raise _ArchiveVerifyUnavailable(
+                        f"Could not list {config.SFTP_DATA_DIR} to verify the rename of "
+                        f"'{remote_filename}' to '{new_path}'."
+                    )
+
+                if rejection:
+                    last_error = rejection
+                elif response.status_code >= 400:
+                    last_error = (
+                        f"Rename-move attempt to '{new_path}' failed with "
+                        f"HTTP {response.status_code}."
+                    )
+                else:
+                    last_error = (
+                        f"Rename-move attempt to '{new_path}' ({vs_label}) returned "
+                        f"HTTP {response.status_code} but '{remote_filename}' is still "
+                        f"present in {config.SFTP_DATA_DIR}."
+                    )
+                    if msg_text:
+                        last_error += f" Server message: {msg_text[:200]}"
+                logger.warning("%s", last_error)
+                row_index = self._row_for_archive(remote_filename)
+                if row_index is None:
+                    return
+                if rejection or response.status_code >= 400:
+                    break
 
         raise RuntimeError(last_error or f"Archive move failed for '{remote_filename}'.")
+
+    def _row_for_archive(self, remote_filename: str) -> Optional[int]:
+        """
+        Row index of *remote_filename* in the data folder, or None when it is
+        already gone after a rename this archive move submitted (the response
+        was lost but the server applied it).
+        """
+        try:
+            _, row_index = self._locate_file_in_data(remote_filename)
+        except _ArchiveFileMissing:
+            if self._archive_submitted:
+                logger.warning(
+                    "'%s' is no longer in %s after an earlier rename submission whose "
+                    "outcome was not confirmed; treating the archive move as complete.",
+                    remote_filename, config.SFTP_DATA_DIR,
+                )
+                return None
+            raise
+        return row_index
+
+    def _file_still_in_data(self, remote_filename: str, checks: int = 3) -> Optional[bool]:
+        """
+        True/False whether *remote_filename* is still listed in the data folder,
+        or None if no listing could be fetched. Each check reloads
+        WebClient.xhtml (resets to home) before navigating, so a stale folder
+        context cannot hide the result. Connection drops only trigger a socket
+        recycle here, never a new login.
+        """
+        listed = False
+        for check in range(1, checks + 1):
+            try:
+                self._reload_client_page()
+                html = self._ajax_navigate_data()
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                logger.warning(
+                    "Verification listing %d/%d for '%s' dropped: %s",
+                    check, checks, remote_filename, exc,
+                )
+                self._recycle_http_adapters()
+                self._invalidate_folder_cache()
+                time.sleep(2 * check)
+                continue
+            if html is None:
+                time.sleep(2)
+                continue
+            listed = True
+            if self._find_row_index(html, remote_filename) is None:
+                return False
+            if check < checks:
+                time.sleep(2)
+        return True if listed else None
 
     def _upload_and_delete(self, remote_filename: str, local_path: Path) -> None:
         """
@@ -1166,8 +1503,7 @@ class SFTPHandler:
         html = self._ajax_navigate_data()
         if html is None:
             raise RuntimeError("Could not refresh data folder listing before delete.")
-        rows = self._parse_file_rows(html)
-        row_index = next((ri for ri, rk in rows if rk == remote_filename), None)
+        row_index = self._find_row_index(html, remote_filename)
         if row_index is None:
             logger.warning(
                 "'%s' not found in data folder after upload — already removed.",
@@ -1175,21 +1511,18 @@ class SFTPHandler:
             )
             return
 
-        self._select_file_for_action(remote_filename)
-
-        r_del = self._session.post(
-            _CLIENT_URL,
-            headers=_AJAX_HEADERS,
-            timeout=15,
-            data={
-                "javax.faces.partial.ajax":    "true",
-                "javax.faces.source":          "toolBarForm:btnDelete",
-                "javax.faces.partial.execute": "@all",
-                "javax.faces.partial.render":  _NAV_RENDER,
-                "toolBarForm:btnDelete":        "toolBarForm:btnDelete",
-                "toolBarForm_SUBMIT":           "1",
-                "javax.faces.ViewState":        self._vs,
-            },
+        delete_data = {
+            "javax.faces.partial.ajax":    "true",
+            "javax.faces.source":          "toolBarForm:btnDelete",
+            "javax.faces.partial.execute": "@all",
+            "javax.faces.partial.render":  _NAV_RENDER,
+            "toolBarForm:btnDelete":        "toolBarForm:btnDelete",
+            "toolBarForm_SUBMIT":           "1",
+        }
+        delete_data.update(self._selection_fields(remote_filename, row_index))
+        delete_data["javax.faces.ViewState"] = self._vs
+        r_del = self._post_ajax(
+            delete_data, timeout=15, retries=2, label=f"delete[{remote_filename}]",
         )
         new_vs = self._extract_vs(r_del.text)
         if new_vs:
