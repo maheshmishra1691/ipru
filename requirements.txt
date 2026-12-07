@@ -1,5 +1,0 @@
-pypandoc_binary
-pdf2docx
-pymupdf4llm
-markdown-pdf
-docx2pdf
